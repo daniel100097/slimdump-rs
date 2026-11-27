@@ -1,0 +1,14 @@
+[package]
+name = "slimdump"
+version = "0.1.0"
+edition = "2024"
+description = "Partial SQL dumps (schema plus rows matching per-table WHERE conditions) for PostgreSQL, MySQL/MariaDB and SQLite"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.9.1", default-features = false, features = ["any", "postgres", "mysql", "sqlite", "runtime-tokio", "tls-rustls"] }
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
