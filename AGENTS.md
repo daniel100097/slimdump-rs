@@ -17,6 +17,9 @@ no speculative features.
 - `tests/roundtrip.rs` – dump → load into empty DB → compare values, schema
   and constraint behaviour; `--no-schema`, foreign-key warnings, batching,
   large MySQL blobs.
+- `Dockerfile` – static musl build into a `scratch` image (binary + empty `/tmp`).
+- `.github/workflows/ci.yml` – fmt, clippy `-D warnings`, all tests with
+  postgres/mariadb services; image build + binary artifact; GHCR push on `v*` tags.
 
 Uses `sqlx` with the `Any` driver; every cell is fetched as a text SQL literal
 produced by the database, so no per-type decoding happens in Rust. The one
@@ -26,7 +29,7 @@ exception is MySQL binary columns, fetched raw and hex-encoded in Rust.
 
 ```sh
 cargo build
-cargo fmt && cargo clippy --all-targets
+cargo fmt && cargo clippy --all-targets -- -D warnings
 cargo test                     # unit tests + SQLite round-trip
 SLIMDUMP_TEST_POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres \
 SLIMDUMP_TEST_MYSQL_URL=mysql://root:pw@127.0.0.1:3306/mysql \

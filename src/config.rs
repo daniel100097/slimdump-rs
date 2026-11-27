@@ -5,7 +5,7 @@ use std::path::Path;
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Tables in dump order (parents before children).
+    /// Tables in dump order (with `--no-schema`, parents before children).
     pub tables: Vec<Table>,
 }
 

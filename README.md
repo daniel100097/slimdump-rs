@@ -125,6 +125,30 @@ time left it first counts each table's matching rows (an extra `count(*)` pass,
 only with this flag); the estimate is by row count across all tables, so it is
 approximate when tables have very different row widths.
 
+## Docker
+
+The image is built `FROM scratch` and contains only the static binary (plus
+an empty `/tmp` for SQLite's temporary files), about 6 MB.
+
+```sh
+docker build -t slimdump .
+
+# Against a server: config and output through a bind mount.
+docker run --rm -v "$PWD:/data" slimdump \
+  --config /data/dump.json --url postgres://user:pass@db.example.com/app --output /data/out.sql
+
+# Against a SQLite file.
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" slimdump \
+  --config /data/dump.json --url sqlite:/data/app.db --output /data/out.sql
+```
+
+The container runs as root, so files it writes into a mounted directory belong
+to root; pass `--user "$(id -u):$(id -g)"` to write them as yourself (the
+directory must then be writable by that user). A database on the Docker host
+itself is reachable with `--network host` on Linux. Pushing a `v*` tag
+publishes the image to `ghcr.io/<owner>/<repo>`; every CI run also uploads the
+static Linux binary as a workflow artifact.
+
 ## Loading and atomicity
 
 ```sh
@@ -180,3 +204,7 @@ sqlite3 -bail target.db < out.sql
   constraint in the target.
 - On failure the exit code is non-zero and `--output` is not written. Output
   already sent to stdout lacks the final `COMMIT;`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

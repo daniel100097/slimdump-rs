@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: pw
+        ports: ["5432:5432"]
+        # Over TCP: during initialisation the server only listens on its socket.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 60
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: pw
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 2s --health-timeout 5s --health-retries 60
+    env:
+      SLIMDUMP_TEST_POSTGRES_URL: postgres://postgres:pw@127.0.0.1:5432/postgres
+      SLIMDUMP_TEST_MYSQL_URL: mysql://root:pw@127.0.0.1:3306/mysql
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked -- --include-ignored
+
+  # One Docker build yields both the image and the static binary.
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: >-
+          docker build -t slimdump:ci
+          --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+          .
+      - name: Smoke test the image
+        run: |
+          docker run --rm slimdump:ci --version
+          mkdir smoke
+          python3 -c "
+          import sqlite3
+          db = sqlite3.connect('smoke/src.db')
+          db.executescript(\"CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'it''s'), (2, 'skip');\")
+          db.commit()"
+          echo '{"tables": [{"name": "t", "where": "id = 1"}]}' > smoke/dump.json
+          docker run --rm -v "$PWD/smoke:/data" slimdump:ci \
+            --config /data/dump.json --url sqlite:/data/src.db --output /data/out.sql
+          cat smoke/out.sql
+          python3 -c "
+          import sqlite3
+          db = sqlite3.connect('smoke/dst.db')
+          db.executescript(open('smoke/out.sql').read())
+          assert db.execute('SELECT id, v FROM t').fetchall() == [(1, \"it's\")]"
+      - name: Extract the binary
+        run: |
+          id=$(docker create slimdump:ci)
+          docker cp "$id:/slimdump" slimdump
+          docker rm "$id"
+          file slimdump
+          ./slimdump --version
+          tar czf slimdump-x86_64-linux-musl.tar.gz slimdump
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slimdump-x86_64-linux-musl
+          path: slimdump-x86_64-linux-musl.tar.gz
+      - name: Save the image for publishing
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: docker save slimdump:ci | gzip > slimdump-image.tar.gz
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: slimdump-image
+          path: slimdump-image.tar.gz
+          retention-days: 1
+
+  # Only a pushed v* tag publishes, as ghcr.io/<owner>/<repo>:<version> and :latest.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: slimdump-image
+      - name: Push to GitHub Container Registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${GITHUB_REF_NAME#v}"
+          gunzip -c slimdump-image.tar.gz | docker load
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$version" latest; do
+            docker tag slimdump:ci "$image:$tag"
+            docker push "$image:$tag"
+          done

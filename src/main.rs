@@ -26,7 +26,7 @@ const BATCH_BYTES: usize = 1 << 20;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// JSON file listing the tables (in insert order) and their WHERE conditions.
+    /// JSON file listing the tables to dump and their WHERE conditions.
     #[arg(long)]
     config: PathBuf,
     /// Only dump data (INSERTs), for loading into an existing schema.

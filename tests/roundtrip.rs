@@ -1,8 +1,10 @@
 //! Round-trip tests: dump a filtered subset with its schema, load it into an
 //! empty database, and check the values, the schema and its behaviour there.
-//! The `--no-schema` dump is also loaded into a database with a pre-created schema.
+//! The `--no-schema` dump is also loaded into a database with a pre-created
+//! schema. Further tests cover foreign keys pointing outside the dump, INSERT
+//! batching and large MySQL blobs.
 //!
-//! The SQLite test always runs. The server tests are `#[ignore]`d and need an
+//! The SQLite tests always run. The server tests are `#[ignore]`d and need an
 //! admin URL whose user may create databases, e.g.
 //!
 //! ```sh
