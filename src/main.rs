@@ -32,6 +32,10 @@ struct Args {
     /// Only dump data (INSERTs), for loading into an existing schema.
     #[arg(long)]
     no_schema: bool,
+    /// Do not drop the dumped tables before creating them (loading then fails
+    /// if a table already exists).
+    #[arg(long)]
+    no_drop: bool,
     /// Fail instead of warning when dumped rows reference rows that are not in the dump.
     #[arg(long)]
     strict: bool,
@@ -107,6 +111,20 @@ async fn run(args: &Args) -> Result<()> {
     // Schema statements: everything that must exist before the rows, and what
     // is added after them (PostgreSQL foreign keys, indexes, sequences).
     let (mut before, mut after) = (Vec::new(), Vec::new());
+    let drop_tables = schema && !args.no_drop;
+    // PostgreSQL drops everything first: all tables in one statement, so
+    // foreign keys among them do not block it, then the enum types the dump
+    // creates. No CASCADE: if anything outside the dump depends on them, the
+    // load fails. Elsewhere each table is dropped right before its CREATE.
+    let mut drops = Vec::new();
+    if drop_tables && backend == Backend::Postgres {
+        let names: Vec<String> = config
+            .tables
+            .iter()
+            .map(|t| backend.quote_ident(&t.name))
+            .collect();
+        drops.push(format!("DROP TABLE IF EXISTS {};", names.join(", ")));
+    }
     if schema {
         for table in &config.tables {
             let fk_adjust: Vec<(String, bool)> = findings
@@ -114,10 +132,19 @@ async fn run(args: &Args) -> Result<()> {
                 .filter(|f| f.table == table.name)
                 .map(|f| (f.constraint.clone(), f.parent_dumped))
                 .collect();
-            let (b, a) = backend
+            let (d, b, a) = backend
                 .schema(&mut conn, &table.name, &fk_adjust)
                 .await
                 .with_context(|| format!("table `{}`", table.name))?;
+            for stmt in d {
+                if drop_tables && !drops.contains(&stmt) {
+                    drops.push(stmt);
+                }
+            }
+            if drop_tables && backend != Backend::Postgres {
+                let name = backend.quote_ident(&table.name);
+                before.push(format!("DROP TABLE IF EXISTS {name};"));
+            }
             for stmt in b {
                 // Shared types (enums) are emitted only once.
                 if !before.contains(&stmt) {
@@ -127,7 +154,11 @@ async fn run(args: &Args) -> Result<()> {
             after.extend(a);
         }
     }
-    let before = before.iter().map(|s| format!("{s}\n")).collect::<String>();
+    let before = drops
+        .iter()
+        .chain(&before)
+        .map(|s| format!("{s}\n"))
+        .collect::<String>();
     let (fk_off, fk_restore) = if schema {
         backend.fk_checks_off()
     } else {
@@ -231,6 +262,14 @@ async fn dump_table(
         .iter()
         .map(|(_, ty)| backend.raw_binary(ty))
         .collect();
+    // SQLite text can be invalid UTF-8. In a UTF-8 database the literals are
+    // fetched as bytes, and such text is written as `CAST(X'..' AS TEXT)`. A
+    // UTF-16 database cannot hold it (and there CAST AS BLOB yields UTF-16).
+    let sqlite_bytes = backend == Backend::Sqlite
+        && sqlx::query_scalar::<_, String>("PRAGMA encoding")
+            .fetch_one(&mut *conn)
+            .await?
+            == "UTF-8";
     let exprs: Vec<String> = names
         .iter()
         .zip(&columns)
@@ -238,6 +277,8 @@ async fn dump_table(
         .map(|((name, (_, ty)), raw)| {
             if *raw {
                 name.clone()
+            } else if sqlite_bytes {
+                format!("CAST({} AS BLOB)", backend.literal(name, ty))
             } else {
                 backend.literal(name, ty)
             }
@@ -268,15 +309,28 @@ async fn dump_table(
             } else {
                 // The literal expressions return the text `NULL` for NULL, so
                 // SQL NULL means the server failed to quote the value.
-                let literal: Option<String> = row.try_get(i)?;
-                let literal = literal.ok_or_else(|| {
+                let no_value = || {
                     anyhow!(
                         "column {}: the database returned no quoted value (too large? \
                          e.g. MySQL max_allowed_packet)",
                         names[i]
                     )
-                })?;
-                backend.push_literal(&mut line, &literal);
+                };
+                if sqlite_bytes {
+                    let bytes: Vec<u8> = row.try_get::<Option<_>, _>(i)?.ok_or_else(no_value)?;
+                    match std::str::from_utf8(&bytes) {
+                        Ok(literal) => backend.push_literal(&mut line, literal),
+                        // Only text (marked `t`) can be invalid UTF-8.
+                        Err(_) => {
+                            line.push_str("CAST(");
+                            push_hex_literal(&mut line, bytes.strip_prefix(b"t").unwrap_or(&bytes));
+                            line.push_str(" AS TEXT)");
+                        }
+                    }
+                } else {
+                    let literal: String = row.try_get::<Option<_>, _>(i)?.ok_or_else(no_value)?;
+                    backend.push_literal(&mut line, &literal);
+                }
             }
         }
         line.push(')');

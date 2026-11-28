@@ -2,7 +2,7 @@
 
 `slimdump`: Rust CLI that writes partial SQL dumps (schema plus INSERTs of rows
 matching per-table `WHERE` conditions from a JSON config; `--no-schema` for data
-only) for PostgreSQL, MySQL/MariaDB and SQLite. Keep it small: few dependencies,
+only; tables are dropped before being created unless `--no-drop`) for PostgreSQL, MySQL/MariaDB and SQLite. Keep it small: few dependencies,
 no speculative features.
 
 ## Layout
@@ -15,15 +15,21 @@ no speculative features.
   (warning, or error with `--strict`).
 - `src/progress.rs` – `--progress` output on stderr.
 - `tests/roundtrip.rs` – dump → load into empty DB → compare values, schema
-  and constraint behaviour; `--no-schema`, foreign-key warnings, batching,
-  large MySQL blobs, MySQL carriage returns.
+  and constraint behaviour; reload over an earlier load and `--no-drop`;
+  `--no-schema`, foreign-key warnings, batching, large MySQL blobs, MySQL
+  carriage returns, SQLite CR/NUL and invalid UTF-8 text (and a UTF-16
+  database), MySQL `sql_mode`, MySQL non-utf8mb4 charsets, PostgreSQL target
+  with `standard_conforming_strings = off` / `array_nulls = off`.
 - `Dockerfile` – static musl build into a `scratch` image (binary + empty `/tmp`).
 - `.github/workflows/ci.yml` – fmt, clippy `-D warnings`, all tests with
   postgres/mariadb services; image build + binary artifact; GHCR push on `v*` tags.
 
 Uses `sqlx` with the `Any` driver; every cell is fetched as a text SQL literal
-produced by the database, so no per-type decoding happens in Rust. The one
-exception is MySQL binary columns, fetched raw and hex-encoded in Rust.
+produced by the database, so no per-type decoding happens in Rust. The
+exceptions are MySQL binary columns, fetched raw and hex-encoded in Rust, and
+SQLite text, fetched unquoted and quoted in Rust (`quote()` stops at NUL; in
+a UTF-8 database all literals are fetched as bytes, so invalid UTF-8 text can
+be written as `CAST(X'..' AS TEXT)`).
 
 ## Build and test
 

@@ -22,6 +22,7 @@ const CONFIG: &str = r#"{"tables": [
     {"name": "orders", "where": "customer_id IN (1, 2)"}
 ]}"#;
 const FULL: &str = r#"{"tables": [{"name": "customers"}, {"name": "orders"}]}"#;
+const FULL_REVERSED: &str = r#"{"tables": [{"name": "orders"}, {"name": "customers"}]}"#;
 
 /// Value that must arrive intact: quote, backslash, newline, non-ASCII, emoji.
 const NOTE: &str = "back\\slash\nünïcødé 日本 😀";
@@ -117,8 +118,41 @@ async fn roundtrip(name: &str, [src_url, dst_url, dst2_url]: [&str; 3], case: &C
     // Dumping the copy must reproduce the original dump byte for byte.
     assert_eq!(slimdump(&dir, dst_url, FULL, &[]), dump);
 
-    // Loading it a second time must fail and change nothing.
-    assert!(load(dst_url, &dump).await.is_err(), "second load succeeded");
+    // Loading it again replaces the tables: no duplicated rows, and a row
+    // changed in between is restored. Also with the tables in reverse order
+    // (PostgreSQL: foreign keys between dumped tables in both directions).
+    let reload = async |dump: &str| {
+        load(dst_url, dump)
+            .await
+            .unwrap_or_else(|e| panic!("reloading dump failed: {e}\n{dump}"));
+    };
+    reload(&dump).await;
+    assert_eq!(slimdump(&dir, dst_url, FULL, &[]), dump);
+    let change = "UPDATE customers SET name = 'changed' WHERE id = 1";
+    connect(dst_url).await.execute(change).await.unwrap();
+    assert_ne!(slimdump(&dir, dst_url, FULL, &[]), dump);
+    reload(&dump).await;
+    assert_eq!(slimdump(&dir, dst_url, FULL, &[]), dump);
+    let reversed = slimdump(&dir, dst_url, FULL_REVERSED, &[]);
+    connect(dst_url).await.execute(change).await.unwrap();
+    reload(&reversed).await;
+    reload(&reversed).await;
+    assert_eq!(slimdump(&dir, dst_url, FULL, &[]), dump);
+
+    // `--no-drop`: the same dump without the DROPs; loading it a second time
+    // must fail and change nothing.
+    let no_drop = slimdump(&dir, src_url, CONFIG, &["--no-drop"]);
+    let without_drops: String = dump
+        .lines()
+        .filter(|l| !l.starts_with("DROP "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_eq!(no_drop, without_drops);
+    assert!(!no_drop.contains("DROP"), "{no_drop}");
+    assert!(
+        load(dst_url, &no_drop).await.is_err(),
+        "second load succeeded"
+    );
     assert_eq!(slimdump(&dir, dst_url, FULL, &[]), dump);
 
     let mut dst = connect(dst_url).await;
@@ -142,7 +176,7 @@ async fn roundtrip(name: &str, [src_url, dst_url, dst2_url]: [&str; 3], case: &C
 
     // `--no-schema`: data only, loaded into a pre-created schema.
     let data = slimdump(&dir, src_url, CONFIG, &["--no-schema"]);
-    assert!(!data.contains("CREATE"), "{data}");
+    assert!(!data.contains("CREATE") && !data.contains("DROP"), "{data}");
     assert_eq!(data.matches("INSERT INTO").count(), 2, "{data}");
     let mut dst2 = connect(dst2_url).await;
     dst2.execute(sqlx::raw_sql(case.schema)).await.unwrap();
@@ -348,6 +382,28 @@ async fn postgres_roundtrip() {
         ],
     })
     .await;
+
+    // A table outside the dump that depends on a dumped table makes the reload
+    // fail (no CASCADE), and the transaction leaves the target unchanged.
+    let dir = temp_dir("postgres-dependent");
+    let dump = slimdump(&dir, &dst, FULL, &[]);
+    let mut conn = connect(&dst).await;
+    conn.execute(
+        "CREATE TABLE extra (customer_id integer REFERENCES customers(id));
+         INSERT INTO extra VALUES (1);
+         UPDATE customers SET name = 'changed' WHERE id = 1",
+    )
+    .await
+    .unwrap();
+    let before = slimdump(&dir, &dst, FULL, &[]);
+    assert_ne!(before, dump);
+    let err = load(&dst, &dump).await.expect_err("reload succeeded");
+    assert!(err.to_string().contains("depend"), "{err}");
+    assert_eq!(slimdump(&dir, &dst, FULL, &[]), before);
+    let fks = "SELECT count(*)::text FROM extra JOIN pg_constraint \
+               ON conrelid = 'extra'::regclass AND contype = 'f'";
+    assert_eq!(text(&mut conn, fks).await, "1");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -803,6 +859,280 @@ async fn mysql_carriage_returns() {
     assert_eq!(
         text(&mut connect(&dst).await, query).await,
         expected.join(",")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `typeof:hex` of every column of every row of `t`, ordered by `id` (SQLite).
+const SQLITE_ROWS: &str = "SELECT group_concat(r, ',') FROM (SELECT id || ':' || typeof(v) || ':' \
+    || hex(v) || ':' || typeof(n) || ':' || hex(n) AS r FROM t ORDER BY id)";
+
+/// Regression: the `sqlite3` shell drops a CR that precedes the LF ending an
+/// input line, and `quote()` stops at an embedded NUL. Both are written as
+/// `replace(..., char(13))` / `replace(..., char(0))`.
+#[tokio::test]
+async fn sqlite_carriage_returns_and_nul() {
+    let dir = temp_dir("sqlite-crnul");
+    let src = format!("sqlite:{}?mode=rwc", dir.join("src.db").display());
+    let many = "line\r\n".repeat(3000);
+    let values = [
+        "a\r\nb",
+        "a\rb",
+        "a\r",
+        "\r\n",
+        "a\\\r\nb",
+        "a\\rb",
+        &many,
+        "a\0b",
+        "\0",
+        "a\0",
+        "x\r\0y\r\n\0",
+        // The default tokens as literal characters, next to the real characters.
+        "\\r\\r_\r\\0\0'",
+    ];
+    let mut conn = connect(&src).await;
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v, n INTEGER)")
+        .await
+        .unwrap();
+    for (id, v) in values.iter().enumerate() {
+        sqlx::query("INSERT INTO t (id, v) VALUES (?, ?)")
+            .bind(id as i64)
+            .bind(v.to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    conn.execute("INSERT INTO t VALUES (100, X'0D0A00', 'not a number'), (101, NULL, 7)")
+        .await
+        .unwrap();
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "t"}]}"#, &[]);
+    assert!(!dump.contains('\r'), "raw carriage return in dump");
+    assert!(!dump.contains('\0'), "raw NUL in dump");
+
+    // What the `sqlite3` shell does to its input.
+    let dst = format!("sqlite:{}?mode=rwc", dir.join("dst.db").display());
+    load(&dst, &dump.replace("\r\n", "\n")).await.unwrap();
+    assert_eq!(
+        text(&mut connect(&dst).await, SQLITE_ROWS).await,
+        text(&mut conn, SQLITE_ROWS).await
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: `pg_get_expr` writes ordinary string literals, which a target
+/// with `standard_conforming_strings = off` reads with backslash escapes, and
+/// a target with `array_nulls = off` read the array element NULL as a string.
+#[tokio::test]
+#[ignore = "needs SLIMDUMP_TEST_POSTGRES_URL"]
+async fn postgres_legacy_target_settings() {
+    let admin = std::env::var("SLIMDUMP_TEST_POSTGRES_URL").expect("SLIMDUMP_TEST_POSTGRES_URL");
+    let src = server_fresh(&admin, "scs_src").await;
+    let dst = server_fresh(&admin, "scs_dst").await;
+    let mut conn = connect(&src).await;
+    conn.execute(
+        r"CREATE TABLE t (id int PRIMARY KEY, v text DEFAULT 'it''s \ ok' CHECK (v <> 'a\b'),
+              arr text[]);
+          CREATE INDEX t_v_idx ON t (id) WHERE v <> 'x\y';
+          INSERT INTO t VALUES (1, 'back\slash', ARRAY['a', NULL, 'NULL']);",
+    )
+    .await
+    .unwrap();
+    connect(&admin)
+        .await
+        .execute(
+            "ALTER DATABASE slimdump_scs_dst SET standard_conforming_strings = off;
+             ALTER DATABASE slimdump_scs_dst SET array_nulls = off",
+        )
+        .await
+        .unwrap();
+    let dir = temp_dir("postgres-scs");
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "t"}]}"#, &[]);
+    // Statement by statement, like psql: PostgreSQL lexes a multi-statement
+    // query string as a whole, before the `SET` in it takes effect. (No value
+    // here contains ";\n".)
+    let mut conn_dst = connect(&dst).await;
+    for stmt in dump.split_inclusive(";\n") {
+        conn_dst
+            .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(stmt.to_string())))
+            .await
+            .unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    drop(conn_dst);
+    let mut dst = connect(&dst).await;
+    assert_eq!(
+        text(&mut dst, "SHOW standard_conforming_strings").await,
+        "off"
+    );
+    assert_eq!(text(&mut dst, "SHOW array_nulls").await, "off");
+    // Deparsing doubles backslashes when off; compare like the source session.
+    dst.execute("SET standard_conforming_strings = on")
+        .await
+        .unwrap();
+    for query in [
+        "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass",
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c'",
+        "SELECT pg_get_indexdef('t_v_idx'::regclass)",
+        "SELECT v FROM t",
+        "SELECT encode(array_send(arr), 'hex') FROM t",
+        "SELECT (arr[2] IS NULL)::text || (arr[3] = 'NULL')::text FROM t",
+    ] {
+        assert_eq!(
+            text(&mut dst, query).await,
+            text(&mut conn, query).await,
+            "{query}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: an AUTO_INCREMENT value 0 was loaded as a new id, zero dates were
+/// rejected by targets with NO_ZERO_DATE / NO_ZERO_IN_DATE, and `where` was
+/// evaluated with the driver's PIPES_AS_CONCAT.
+#[tokio::test]
+#[ignore = "needs SLIMDUMP_TEST_MYSQL_URL"]
+async fn mysql_sql_mode() {
+    let admin = std::env::var("SLIMDUMP_TEST_MYSQL_URL").expect("SLIMDUMP_TEST_MYSQL_URL");
+    let src = server_fresh(&admin, "mode_src").await;
+    let mut conn = connect(&src).await;
+    conn.execute(
+        "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
+         CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, d DATE, dt DATETIME, v VARCHAR(10));
+         INSERT INTO t VALUES (0, '0000-00-00', '0000-00-00 00:00:00', 'zero'),
+             (5, '2024-00-01', '2024-01-00 10:00:00', 'five'), (6, '2024-02-29', NULL, 'six');",
+    )
+    .await
+    .unwrap();
+    // CAST AS CHAR: MySQL 8.4 shows `2024-00-01` as `0000-00-00` when a DATE is
+    // concatenated directly in a session with NO_ZERO_IN_DATE (its default).
+    let rows = "SELECT CAST(GROUP_CONCAT(id, ':', CAST(d AS CHAR), ':', \
+                COALESCE(CAST(dt AS CHAR), 'NULL'), ':', v ORDER BY id) AS CHAR) FROM t";
+    let expected = text(&mut conn, rows).await;
+    let dir = temp_dir("mysql-mode");
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "t"}]}"#, &[]);
+    // Stand-ins for targets configured with these modes.
+    let modes = [
+        "STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT",
+        "",
+        "TRADITIONAL",
+    ];
+    for (i, mode) in modes.iter().enumerate() {
+        let dst = server_fresh(&admin, &format!("mode_dst{i}")).await;
+        load(&dst, &format!("SET sql_mode = '{mode}';\n{dump}"))
+            .await
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(
+            text(&mut connect(&dst).await, rows).await,
+            expected,
+            "{mode}"
+        );
+    }
+
+    // The server evaluates `||` as OR unless its global sql_mode contains
+    // PIPES_AS_CONCAT (not by default); the driver adds it to its sessions.
+    let config = r#"{"tables": [{"name": "t", "where": "id = 5 || id = 6"}]}"#;
+    let data = slimdump(&dir, &src, config, &["--no-schema"]);
+    assert!(data.contains("'five'") && data.contains("'six'"), "{data}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: SQLite text that is not valid UTF-8 made the dump fail; it is
+/// written as `CAST(X'..' AS TEXT)`.
+#[tokio::test]
+async fn sqlite_invalid_utf8() {
+    let dir = temp_dir("sqlite-utf8");
+    let src = format!("sqlite:{}?mode=rwc", dir.join("src.db").display());
+    let mut conn = connect(&src).await;
+    conn.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v, n INTEGER);
+         INSERT INTO t (id, v) VALUES (1, CAST(X'61E962' AS TEXT)), (2, CAST(X'FF' AS TEXT)),
+             (3, CAST(X'E282' AS TEXT)), (4, CAST(X'C0AF' AS TEXT)),
+             (5, CAST(X'E90D0A0027E90D' AS TEXT)), (6, 'plain'), (7, 'ünï' || char(13, 10, 0)),
+             (8, ''), (9, NULL);
+         INSERT INTO t VALUES (10, X'E9', CAST(X'E9' AS TEXT));",
+    )
+    .await
+    .unwrap();
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "t"}]}"#, &[]);
+    assert!(dump.contains("CAST(X'61E962' AS TEXT)"), "{dump}");
+    assert!(!dump.contains('\r') && !dump.contains('\0'), "{dump}");
+    let dst = format!("sqlite:{}?mode=rwc", dir.join("dst.db").display());
+    load(&dst, &dump.replace("\r\n", "\n")).await.unwrap();
+    assert_eq!(
+        text(&mut connect(&dst).await, SQLITE_ROWS).await,
+        text(&mut conn, SQLITE_ROWS).await
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A UTF-16 database keeps its text path (it cannot hold invalid UTF-8).
+#[tokio::test]
+async fn sqlite_utf16() {
+    let dir = temp_dir("sqlite-utf16");
+    let src = format!("sqlite:{}?mode=rwc", dir.join("src.db").display());
+    let mut conn = connect(&src).await;
+    conn.execute("PRAGMA encoding = 'UTF-16le'; CREATE TABLE t (id INTEGER PRIMARY KEY, v)")
+        .await
+        .unwrap();
+    assert_eq!(text(&mut conn, "PRAGMA encoding").await, "UTF-16le");
+    for (id, v) in [NOTE, "it's\r\n\0x", "\r", "plain"].iter().enumerate() {
+        sqlx::query("INSERT INTO t VALUES (?, ?)")
+            .bind(id as i64)
+            .bind(v.to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "t"}]}"#, &[]);
+    let dst = format!("sqlite:{}?mode=rwc", dir.join("dst.db").display());
+    load(&dst, &dump.replace("\r\n", "\n")).await.unwrap();
+    let rows = async |conn: &mut AnyConnection| -> Vec<(i64, String, String)> {
+        sqlx::query_as("SELECT id, v, typeof(v) FROM t ORDER BY id")
+            .fetch_all(conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows(&mut connect(&dst).await).await, rows(&mut conn).await);
+    assert_eq!(rows(&mut conn).await.len(), 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: MariaDB's QUOTE() returns NULL (MySQL 8.4: an error) for some
+/// Shift-JIS values, and a byte without a Unicode mapping in the column's
+/// charset was dumped as `?`.
+#[tokio::test]
+#[ignore = "needs SLIMDUMP_TEST_MYSQL_URL"]
+async fn mysql_charsets() {
+    let admin = std::env::var("SLIMDUMP_TEST_MYSQL_URL").expect("SLIMDUMP_TEST_MYSQL_URL");
+    let src = server_fresh(&admin, "cs_src").await;
+    let mut conn = connect(&src).await;
+    conn.execute(
+        r"CREATE TABLE c (id INT PRIMARY KEY, s VARCHAR(20) CHARACTER SET sjis,
+              w VARCHAR(20) CHARACTER SET cp1251, g TEXT CHARACTER SET gbk,
+              l VARCHAR(20) CHARACTER SET latin1, u3 VARCHAR(20) CHARACTER SET utf8mb3,
+              u4 TEXT CHARACTER SET utf8mb4);
+          INSERT INTO c VALUES
+              (1, '日本語', 'Привет', '中文', 'ünï', 'ü€', '😀'),
+              (2, 'a\r\nb''c\\d', 'a\r\nb''c\\d', 'a\r\nb''c\\d', 'a\r\nb''c\\d',
+                  'a\r\nb''c\\d', 'a\r\nb''c\\d'),
+              (3, CONVERT(UNHEX('27275C5C') USING sjis), CONVERT(UNHEX('98') USING cp1251),
+                  NULL, NULL, NULL, NULL),
+              (4, CONVERT(UNHEX('27272727') USING sjis), CONVERT(UNHEX('61980D0A62') USING cp1251),
+                  '', '', '', ''),
+              (5, NULL, NULL, NULL, NULL, NULL, NULL);",
+    )
+    .await
+    .unwrap();
+    let rows = "SELECT CAST(GROUP_CONCAT(CONCAT_WS(':', id, COALESCE(HEX(s), 'N'), \
+                COALESCE(HEX(w), 'N'), COALESCE(HEX(g), 'N'), COALESCE(HEX(l), 'N'), \
+                COALESCE(HEX(u3), 'N'), COALESCE(HEX(u4), 'N')) ORDER BY id) AS CHAR) FROM c";
+    let dir = temp_dir("mysql-cs");
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "c"}]}"#, &[]);
+    assert!(!dump.contains('\r'), "raw carriage return in dump:\n{dump}");
+    let dst = server_fresh(&admin, "cs_dst").await;
+    load(&dst, &dump.replace("\r\n", "\n")).await.unwrap();
+    assert_eq!(
+        text(&mut connect(&dst).await, rows).await,
+        text(&mut conn, rows).await
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

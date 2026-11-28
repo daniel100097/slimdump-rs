@@ -3,7 +3,8 @@
 Partial SQL dumps for PostgreSQL, MySQL/MariaDB and SQLite. Instead of dumping
 a whole database, list the tables you want and a `WHERE` condition for each,
 e.g. "only these customers and their orders". The dump contains the schema of
-those tables plus the matching rows, ready to load into an empty database.
+those tables plus the matching rows, ready to load into an empty database
+(or over an earlier load: the dumped tables are dropped and recreated).
 
 ## Usage
 
@@ -19,6 +20,7 @@ slimdump --config dump.json --url sqlite:data.db --no-schema
 | `--url <url>` | `postgres://` / `postgresql://`, `mysql://` / `mariadb://`, `sqlite:<path>`. Falls back to `DATABASE_URL`. Credentials belong here, never in the config. |
 | `--output <file>` | Output file; default stdout. Only written if the dump succeeds. |
 | `--no-schema` | Data only (`INSERT`s), for loading into a database that already has the tables. |
+| `--no-drop` | No `DROP TABLE IF EXISTS` before the schema: loading fails if a table already exists. |
 | `--strict` | Fail (exit 1, no output) instead of warning when dumped rows reference rows that are not in the dump. |
 | `--progress` | Show table, rows, rows/s, MB written, percentage and an estimated time left on stderr. |
 
@@ -48,16 +50,40 @@ slimdump --config dump.json --url sqlite:data.db --no-schema
 All tables are read in one read-only snapshot transaction, so schema and rows
 are consistent across tables. Values are quoted by the database itself
 (`quote_nullable(col::text)`, `QUOTE(col)` / hex literals for binary columns,
-`quote(col)`); MySQL binary columns are fetched as raw bytes and written as
-hex literals by slimdump. In MySQL/MariaDB dumps carriage returns are written
-as `\r`, so the file survives the `mysql` client, which otherwise turns CRLF
-into LF. A value that is not NULL is never written as NULL:
-if the server cannot quote it (e.g. a MySQL value whose quoted form exceeds
-`max_allowed_packet`), the dump fails with an error naming the table and
-column. Rows are grouped into multi-row `INSERT`s of at most 500 rows or about
-1 MB (a larger single row gets a statement of its own), written as they are
-read, so memory use stays flat. Generated columns are left out of the
-`INSERT`s; the target recomputes them.
+`quote(col)` except for text); MySQL binary columns are fetched as raw bytes
+and written as hex literals by slimdump, and SQLite text is quoted by
+slimdump. In MySQL/MariaDB dumps carriage returns are written as `\r`, so the
+file survives the `mysql` client, which otherwise turns CRLF into LF. SQLite
+literals have no escapes, and the `sqlite3` shell drops a CR before LF too, so
+SQLite text containing a carriage return or NUL is written as
+`replace('a\rb', '\r', char(13))` (likewise `char(0)`). SQLite text that is
+not valid UTF-8 is written as `CAST(X'..' AS TEXT)`, which keeps its bytes
+only in a UTF-8 target. MySQL/MariaDB character columns in other charsets than
+`utf8mb4`, `utf8mb3` and `latin1` are quoted after conversion to utf8mb4, or,
+if a value does not survive that conversion byte for byte (e.g. a byte
+without a Unicode mapping, which would become `?`), written as
+`_binary X'..'`, which the column stores unchanged. A value that is not
+NULL is never written as NULL: if the server cannot quote it (e.g. a MySQL
+value whose quoted form exceeds `max_allowed_packet`), the dump fails with an
+error naming the table and column. Rows are grouped into multi-row `INSERT`s
+of at most 500 rows or about 1 MB (a larger single row gets a statement of its
+own), written as they are read, so memory use stays flat. Generated columns
+are left out of the `INSERT`s; the target recomputes them.
+
+Session settings at the top of the file:
+
+- **PostgreSQL**: `SET standard_conforming_strings = on`, so string literals
+  in defaults, checks and indexes keep their backslashes in a target where it
+  is off (as `pg_dump` does), and `SET array_nulls = on`, so `NULL` elements
+  of arrays stay NULL.
+- **MySQL/MariaDB**: the target's `sql_mode` is kept, minus
+  `NO_BACKSLASH_ESCAPES` (the literals use backslash escapes),
+  `NO_ZERO_DATE` / `NO_ZERO_IN_DATE` / `TRADITIONAL` (so `0000-00-00` loads),
+  plus `NO_AUTO_VALUE_ON_ZERO` (so an `AUTO_INCREMENT` value 0 stays 0).
+  Strict mode stays as the target has it. `where` is evaluated with the
+  server's global `sql_mode` (so `||` means what it means in your own client,
+  usually OR), and `SHOW CREATE TABLE` runs with an empty `sql_mode`, as in
+  `mysqldump`.
 
 Schema (unless `--no-schema`):
 
@@ -74,9 +100,15 @@ Schema (unless `--no-schema`):
   does not matter (self-references work). Each owned sequence is set to its
   source position (`setval`), so new rows get fresh ids.
 
-There is never a `DROP` or `IF NOT EXISTS`: if a table already exists in the
-target, loading fails at its `CREATE TABLE`. Use an empty database, or
-`--no-schema` to add rows to existing tables.
+Each dumped table is dropped before it is created (`DROP TABLE IF EXISTS`), so
+the same dump can be loaded again and replaces the earlier load. MySQL/MariaDB
+and SQLite drop each table right before its `CREATE TABLE`; PostgreSQL drops
+all dumped tables in one statement after `BEGIN`, then the enum types the dump
+creates (`DROP TYPE IF EXISTS`). There is no `CASCADE`: if a table or view
+outside the dump depends on a dumped table or enum type, the PostgreSQL load
+fails instead of removing it. Nothing else is dropped, and there is never
+`IF NOT EXISTS`. With `--no-drop` (or `--no-schema`) there is no `DROP`: loading
+fails at the `CREATE TABLE` of a table that already exists.
 
 ## Foreign keys pointing outside the dump
 
@@ -160,18 +192,21 @@ sqlite3 -bail target.db < out.sql
 ```
 
 - **PostgreSQL**: the whole file is one transaction (`BEGIN` … `COMMIT`),
-  schema included. A failing or truncated load leaves nothing behind; psql
-  keeps reading after an error but the aborted transaction ends in `ROLLBACK`.
-- **SQLite**: the whole file is one transaction. Load with `sqlite3 -bail`:
-  without it the CLI continues after an error (e.g. "table already exists")
-  and commits the remaining statements, duplicating rows of tables without a
-  primary or unique key. A truncated file is rolled back either way.
-- **MySQL/MariaDB**: DDL commits implicitly, so the `CREATE TABLE`s come
-  first, outside the transaction, followed by the rows in one transaction. The
-  rows are all-or-nothing; the tables are not: a load that fails during the
-  data part leaves empty tables behind. The `mysql` client stops at the first
-  error by default; with `--force` it continues, and rows of tables without a
-  primary or unique key are duplicated.
+  drops and schema included. A failing or truncated load leaves nothing
+  behind (the old tables stay); psql keeps reading after an error but the
+  aborted transaction ends in `ROLLBACK`.
+- **SQLite**: the whole file is one transaction, drops included. Load with
+  `sqlite3 -bail`: without it the CLI continues after an error (e.g. "table
+  already exists" with `--no-drop`) and commits the remaining statements,
+  duplicating rows of tables without a primary or unique key. A truncated
+  file is rolled back either way.
+- **MySQL/MariaDB**: DDL commits implicitly, so the `DROP`s and
+  `CREATE TABLE`s come first, outside the transaction, followed by the rows in
+  one transaction. The rows are all-or-nothing; the tables are not: a load
+  that fails midway has already dropped the old tables, and one that fails
+  during the data part leaves empty tables behind. The `mysql` client stops at
+  the first error by default; with `--force` it continues, and rows of tables
+  without a primary or unique key are duplicated.
 - With `--no-schema`, the file is only `INSERT`s in one transaction on every
   engine, and sequences / counters in the target are not touched.
 - **Packet size (MySQL/MariaDB)**: the loading server refuses any statement
