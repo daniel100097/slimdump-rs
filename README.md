@@ -180,8 +180,9 @@ The container runs as root, so files it writes into a mounted directory belong
 to root; pass `--user "$(id -u):$(id -g)"` to write them as yourself (the
 directory must then be writable by that user). A database on the Docker host
 itself is reachable with `--network host` on Linux. Pushing a `v*` tag
-publishes the image to `ghcr.io/<owner>/<repo>`; every CI run also uploads the
-static Linux binary as a workflow artifact.
+publishes the image to `ghcr.io/<owner>/<repo>` and creates a GitHub release
+with the static Linux binary; every CI run also uploads that binary as a
+workflow artifact.
 
 ## Loading and atomicity
 

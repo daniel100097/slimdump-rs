@@ -22,7 +22,7 @@ no speculative features.
   with `standard_conforming_strings = off` / `array_nulls = off`.
 - `Dockerfile` – static musl build into a `scratch` image (binary + empty `/tmp`).
 - `.github/workflows/ci.yml` – fmt, clippy `-D warnings`, all tests with
-  postgres/mariadb services; image build + binary artifact; GHCR push on `v*` tags.
+  postgres/mariadb services; image build + binary artifact; GHCR push and GitHub release on `v*` tags.
 
 Uses `sqlx` with the `Any` driver; every cell is fetched as a text SQL literal
 produced by the database, so no per-type decoding happens in Rust. The
