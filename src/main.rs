@@ -269,13 +269,14 @@ async fn dump_table(
                 // The literal expressions return the text `NULL` for NULL, so
                 // SQL NULL means the server failed to quote the value.
                 let literal: Option<String> = row.try_get(i)?;
-                line.push_str(&literal.ok_or_else(|| {
+                let literal = literal.ok_or_else(|| {
                     anyhow!(
                         "column {}: the database returned no quoted value (too large? \
                          e.g. MySQL max_allowed_packet)",
                         names[i]
                     )
-                })?);
+                })?;
+                backend.push_literal(&mut line, &literal);
             }
         }
         line.push(')');

@@ -49,7 +49,9 @@ All tables are read in one read-only snapshot transaction, so schema and rows
 are consistent across tables. Values are quoted by the database itself
 (`quote_nullable(col::text)`, `QUOTE(col)` / hex literals for binary columns,
 `quote(col)`); MySQL binary columns are fetched as raw bytes and written as
-hex literals by slimdump. A value that is not NULL is never written as NULL:
+hex literals by slimdump. In MySQL/MariaDB dumps carriage returns are written
+as `\r`, so the file survives the `mysql` client, which otherwise turns CRLF
+into LF. A value that is not NULL is never written as NULL:
 if the server cannot quote it (e.g. a MySQL value whose quoted form exceeds
 `max_allowed_packet`), the dump fails with an error naming the table and
 column. Rows are grouped into multi-row `INSERT`s of at most 500 rows or about

@@ -756,3 +756,53 @@ async fn mysql_large_blob() {
     assert!(dump.contains("('2', NULL)"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression: QUOTE() leaves carriage returns raw, and the `mysql` client
+/// (without `--binary-mode`) turned CRLF inside values into LF on restore.
+#[tokio::test]
+#[ignore = "needs SLIMDUMP_TEST_MYSQL_URL"]
+async fn mysql_carriage_returns() {
+    let admin = std::env::var("SLIMDUMP_TEST_MYSQL_URL").expect("SLIMDUMP_TEST_MYSQL_URL");
+    let values = [
+        "a\r\nb",
+        "a\rb",
+        "a\\rb",
+        "a\\\r\nb",
+        "a\r",
+        "\r\none\r\ntwo\r\n\r\n",
+    ];
+    let src = server_fresh(&admin, "crlf_src").await;
+    let mut conn = connect(&src).await;
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, txt TEXT, vc VARCHAR(100))")
+        .await
+        .unwrap();
+    for (id, v) in values.iter().enumerate() {
+        sqlx::query("INSERT INTO t VALUES (?, ?, ?)")
+            .bind(id as i32)
+            .bind(*v)
+            .bind(*v)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let dir = temp_dir("mysql-crlf");
+    let dump = slimdump(&dir, &src, r#"{"tables": [{"name": "t"}]}"#, &[]);
+    assert!(!dump.contains('\r'), "raw carriage return in dump:\n{dump}");
+
+    // What the `mysql` client does to its input.
+    let dst = server_fresh(&admin, "crlf_dst").await;
+    load(&dst, &dump.replace("\r\n", "\n")).await.unwrap();
+    let query = "SELECT CAST(GROUP_CONCAT(HEX(txt), ':', HEX(vc) ORDER BY id) AS CHAR) FROM t";
+    let expected: Vec<String> = values
+        .iter()
+        .map(|v| {
+            let hex: String = v.bytes().map(|b| format!("{b:02X}")).collect();
+            format!("{hex}:{hex}")
+        })
+        .collect();
+    assert_eq!(
+        text(&mut connect(&dst).await, query).await,
+        expected.join(",")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

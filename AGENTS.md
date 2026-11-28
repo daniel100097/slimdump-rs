@@ -16,7 +16,7 @@ no speculative features.
 - `src/progress.rs` – `--progress` output on stderr.
 - `tests/roundtrip.rs` – dump → load into empty DB → compare values, schema
   and constraint behaviour; `--no-schema`, foreign-key warnings, batching,
-  large MySQL blobs.
+  large MySQL blobs, MySQL carriage returns.
 - `Dockerfile` – static musl build into a `scratch` image (binary + empty `/tmp`).
 - `.github/workflows/ci.yml` – fmt, clippy `-D warnings`, all tests with
   postgres/mariadb services; image build + binary artifact; GHCR push on `v*` tags.

@@ -230,6 +230,18 @@ impl Backend {
         }
     }
 
+    /// Appends a literal returned by [`Self::literal`] to a row. MySQL's `QUOTE()`
+    /// leaves carriage returns raw, and the `mysql` client (without
+    /// `--binary-mode`) turns CRLF into LF, so they are written as `\r`. A raw CR
+    /// is never escaped by a backslash, since `QUOTE()` doubles every backslash.
+    pub fn push_literal(self, line: &mut String, literal: &str) {
+        if self == Self::MySql && literal.contains('\r') {
+            line.push_str(&literal.replace('\r', "\\r"));
+        } else {
+            line.push_str(literal);
+        }
+    }
+
     /// Prefix of every INSERT statement.
     pub fn insert_prefix(self, table: &str, cols: &str) -> String {
         // Lets PostgreSQL accept values for GENERATED ALWAYS identity columns.
