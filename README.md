@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="64" height="64" alt="slimdump logo">
+
 # slimdump
 
 Partial SQL dumps for PostgreSQL, MySQL/MariaDB and SQLite. Instead of dumping

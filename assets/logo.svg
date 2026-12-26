@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>slimdump</title>
+  <rect width="64" height="64" rx="14" fill="#9a3412"/>
+  <path d="M8 16v32c0 3.6 6.7 6.5 15 6.5S38 51.6 38 48V16z" fill="#fff"/>
+  <path d="M8 27c0 3.6 6.7 6.5 15 6.5S38 30.6 38 27v11c0 3.6-6.7 6.5-15 6.5S8 41.6 8 38z" fill="#fbbf24" stroke="#9a3412" stroke-width="2.5"/>
+  <ellipse cx="23" cy="16" rx="15" ry="6.5" fill="#fed7aa"/>
+  <path d="M44 34h12m-6-6.5 6.5 6.5-6.5 6.5" fill="none" stroke="#fbbf24" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
